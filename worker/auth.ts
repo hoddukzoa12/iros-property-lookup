@@ -37,6 +37,7 @@ export const AUTH_CONFIGURATION_ERROR =
 
 const AUTHORIZE_ENDPOINT = 'https://auth.worksmobile.com/oauth2/v2.0/authorize';
 const TOKEN_ENDPOINT = 'https://auth.worksmobile.com/oauth2/v2.0/token';
+const END_SESSION_ENDPOINT = 'https://auth.worksmobile.com/oauth2/v2.0/logout';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -176,6 +177,10 @@ function callbackUrl(request: Request): string {
   return new URL('/auth/callback', new URL(request.url).origin).toString();
 }
 
+function loggedOutUrl(request: Request): string {
+  return new URL('/auth/logged-out', new URL(request.url).origin).toString();
+}
+
 export async function createSessionToken(
   sub: string,
   secret: string,
@@ -304,10 +309,10 @@ async function handleCallback(request: Request, env: AuthEnv): Promise<Response>
     return finish(text('네이버웍스 ID Token이 없습니다.', 502));
   }
 
-  // 네이버웍스 공식 문서에는 JWKS 엔드포인트와 ID Token 클레임 목록이 공개되어 있지 않다.
-  // 따라서 여기서는 서명을 검증할 수 있는 키를 임의로 추측하지 않는다. 대신 client_secret을 쓰는
-  // confidential client가 code를 TLS 서버 간 통신으로 토큰 엔드포인트에 교환한 응답을 신뢰하고,
-  // ID Token 페이로드는 세션의 사용자 식별자를 얻는 용도로만 디코드한다.
+  // 이 confidential client 흐름에서는 브라우저가 ID Token을 전달하지 않는다. 서버가 client_secret과
+  // code를 TLS 서버 간 통신으로 직접 교환한 응답을 신뢰하므로, 여기서는 서명 검증에 의존하지 않고
+  // 페이로드를 사용자 식별 용도로만 디코드한다. 디스커버리에 jwks_uri가 실제로 존재하므로 이후
+  // 검증이 필요해지면 https://auth.worksmobile.com/oauth2/v2.0/certs/oauth2 를 사용할 수 있다.
   const payload = decodeIdTokenPayload(tokens.id_token);
   if (!payload) return finish(text('네이버웍스 ID Token이 유효하지 않습니다.', 502));
 
@@ -325,21 +330,54 @@ async function handleCallback(request: Request, env: AuthEnv): Promise<Response>
   return finish(response);
 }
 
-function handleLogout(request: Request): Response {
+function handleLogout(request: Request, env: AuthEnv): Response {
   if (request.method !== 'GET' && request.method !== 'POST') return methodNotAllowed();
-  const response = redirect('/auth/login');
+  const config = getAuthConfig(env);
+  if (!config) {
+    const response = configurationError();
+    response.headers.append('Set-Cookie', expireCookie(SESSION_COOKIE_NAME, '/'));
+    return response;
+  }
+
+  const logoutUrl = new URL(END_SESSION_ENDPOINT);
+  logoutUrl.search = new URLSearchParams({
+    client_id: config.clientId,
+    post_logout_redirect_uri: loggedOutUrl(request),
+  }).toString();
+
+  // ID Token은 보관하지 않으므로 id_token_hint를 다시 쿠키에 넣지 않는다. 표준에서 이 경우
+  // post_logout_redirect_uri를 등록한 RP는 client_id로 식별할 수 있다. 반환 화면은 상태를
+  // 변경하지 않으므로 선택 파라미터인 state도 만들지 않는다.
+  const response = redirect(logoutUrl.toString());
   response.headers.append('Set-Cookie', expireCookie(SESSION_COOKIE_NAME, '/'));
   return response;
 }
 
+function handleLoggedOut(request: Request): Response {
+  if (request.method !== 'GET') return methodNotAllowed();
+  return new Response(
+    '<!doctype html><html lang="ko"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>로그아웃</title></head><body><main><h1>로그아웃되었습니다</h1><p><a href="/auth/login">다시 로그인</a></p></main></body></html>',
+    {
+      headers: {
+        'Content-Type': 'text/html; charset=UTF-8',
+        'Cache-Control': 'no-store',
+      },
+    },
+  );
+}
+
 export function isAuthPath(pathname: string): boolean {
-  return pathname === '/auth/login' || pathname === '/auth/callback' || pathname === '/auth/logout';
+  return pathname === '/auth/login'
+    || pathname === '/auth/callback'
+    || pathname === '/auth/logout'
+    || pathname === '/auth/logged-out';
 }
 
 export async function handleAuthRequest(request: Request, env: AuthEnv): Promise<Response | null> {
   const pathname = new URL(request.url).pathname;
   if (pathname === '/auth/login') return handleLogin(request, env);
   if (pathname === '/auth/callback') return handleCallback(request, env);
-  if (pathname === '/auth/logout') return handleLogout(request);
+  if (pathname === '/auth/logout') return handleLogout(request, env);
+  if (pathname === '/auth/logged-out') return handleLoggedOut(request);
   return null;
 }
