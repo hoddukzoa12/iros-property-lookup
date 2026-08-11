@@ -20,6 +20,7 @@ import {
   cleanupPropertyRegisterArtifacts,
   downloadPropertyRegisterPdf,
 } from './iros/register';
+import { getAuthConfig, getSession, handleAuthRequest, isAuthPath } from './auth';
 import type {
   BuildingRegisterDownloadRequest,
   BuildingRegisterRequestItem,
@@ -54,6 +55,10 @@ export interface Env {
   BUILDING_REGISTER_DB?: D1Database;
   BUILDING_REGISTER_PDFS?: R2Bucket;
   ADMIN_TOKEN?: string; // 수동 갱신 엔드포인트 보호 (선택)
+  NAVERWORKS_CLIENT_ID?: string;
+  NAVERWORKS_CLIENT_SECRET?: string;
+  NAVERWORKS_DOMAIN?: string;
+  SESSION_SECRET?: string;
 }
 
 const CORS = {
@@ -173,20 +178,16 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
-    if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
+    if (isAuthPath(url.pathname)) {
+      const response = await handleAuthRequest(request, env);
+      if (response) return response;
+    }
 
     if (url.pathname === '/api/health') {
       return json({ ok: true, service: 'iros-property-lookup' });
     }
 
-    // 법정동코드 캐시 상태
-    if (url.pathname === '/api/ldong/status') {
-      const metaStr = await env.LDONG.get(KV_META);
-      const meta: LdongMeta | null = metaStr ? JSON.parse(metaStr) : null;
-      return json({ ok: true, cached: Boolean(meta), meta });
-    }
-
-    // ④ 수동 강제 갱신 (ADMIN_TOKEN 설정 시 보호)
+    // 스크립트와 cron에서 쓰는 관리 경로는 세션 쿠키 대신 기존 ADMIN_TOKEN 검사를 유지한다.
     if (url.pathname === '/api/admin/refresh-ldong' && request.method === 'POST') {
       if (env.ADMIN_TOKEN && request.headers.get('x-admin-token') !== env.ADMIN_TOKEN) {
         return json({ ok: false, error: '인증 실패' }, 401);
@@ -197,6 +198,37 @@ export default {
       } catch (e: any) {
         return json({ ok: false, error: e?.message ?? '갱신 실패' }, 502);
       }
+    }
+
+    // 인증 설정 하나라도 빠지면 기존 세션도 받지 않는다. 보호 경로는 항상 fail-closed다.
+    const authConfig = getAuthConfig(env);
+    const session = authConfig
+      ? await getSession(request, authConfig.sessionSecret)
+      : null;
+    if (!session) {
+      if (url.pathname.startsWith('/api/')) {
+        const response = json({ ok: false, error: '로그인이 필요합니다.' }, 401);
+        response.headers.set('Cache-Control', 'no-store');
+        return response;
+      }
+      if (request.headers.get('Accept')?.toLowerCase().includes('text/html')) {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: '/auth/login', 'Cache-Control': 'no-store' },
+        });
+      }
+      const response = json({ ok: false, error: '로그인이 필요합니다.' }, 401);
+      response.headers.set('Cache-Control', 'no-store');
+      return response;
+    }
+
+    if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
+
+    // 법정동코드 캐시 상태
+    if (url.pathname === '/api/ldong/status') {
+      const metaStr = await env.LDONG.get(KV_META);
+      const meta: LdongMeta | null = metaStr ? JSON.parse(metaStr) : null;
+      return json({ ok: true, cached: Boolean(meta), meta });
     }
 
     // 주소 → PNU 일괄 변환 (부트스트랩/TTL 갱신 포함)
