@@ -17,14 +17,15 @@ const EXTERNAL_REQUEST_TIMEOUT_MS = 30_000;
 const KOREACONNECT_RETRY_DELAYS_MS = [500, 1_000];
 
 // PDF만 받고 공동담보 목록은 제외한다. 매매목록과 말소사항은 모두 포함한다.
-// display는 '0'이 말소사항 포함, '1'이 현재 유효사항만이다. 세무 검토에는 과거 근저당·
-// 가압류의 설정·말소 이력과 이전 소유권 이력이 필요하므로 포함본으로 뗀다.
+// display(등기기록종류)는 명세상 '1'이 유효사항, '2'가 말소포함이고 기본값은 '2'다.
+// 0은 정의되지 않은 값이므로 쓰지 않는다. 세무 검토에는 과거 근저당·가압류의 설정·말소
+// 이력과 이전 소유권 이력이 필요하므로 말소포함으로 뗀다.
 const PROPERTY_REGISTER_OPTIONS = {
   pdfHex: 'Y',
   xmlYn: 'N',
   cmortCheck: 'N',
   tradeCheck: 'Y',
-  display: '0',
+  display: '2',
 } as const;
 
 // 발급 옵션이 바뀌면 같은 부동산이라도 내용이 다른 PDF가 나온다. 캐시 키에 옵션을 함께 넣어
@@ -58,7 +59,7 @@ interface KoreaConnectRequestParameters {
   xmlYn: 'N';
   cmortCheck: 'N';
   tradeCheck: 'Y';
-  display: '0';
+  display: '2';
 }
 
 interface KoreaConnectResponse {
