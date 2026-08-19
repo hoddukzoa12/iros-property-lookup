@@ -140,6 +140,7 @@ npm install
 npx wrangler d1 execute iros-building-register --local --file=./migrations/0001_building_register_cache.sql
 npx wrangler d1 execute iros-building-register --local --file=./migrations/0002_land_register_cache.sql
 npx wrangler d1 execute iros-building-register --local --file=./migrations/0003_property_register_cache.sql
+npx wrangler d1 execute iros-building-register --local --file=./migrations/0004_property_register_options_key.sql
 
 npm run dev          # 프론트(5173) + Worker(8787) 로컬 실행
 npm run build        # 프론트 빌드 → dist/
@@ -161,7 +162,7 @@ npx wrangler secret put MON_PW
 npx wrangler secret put ADMIN_TOKEN
 ```
 
-배포에는 KV 네임스페이스(`LDONG`), 건축물·토지대장·등기부등본이 함께 쓰는 D1/R2, Cron이 `wrangler.toml`에 설정돼 있다. 신규 환경에는 `migrations/0001_building_register_cache.sql`, `0002_land_register_cache.sql`, `0003_property_register_cache.sql`을 순서대로 적용한다. 상가/오피스 기준시가는 별도 적재 없이 Hometax를 실시간 조회하며, 지번 주소는 KV의 법정동코드로 도로명 검색 단계를 생략한다.
+배포에는 KV 네임스페이스(`LDONG`), 건축물·토지대장·등기부등본이 함께 쓰는 D1/R2, Cron이 `wrangler.toml`에 설정돼 있다. 신규 환경에는 `migrations/0001_building_register_cache.sql`, `0002_land_register_cache.sql`, `0003_property_register_cache.sql`, `0004_property_register_options_key.sql`을 순서대로 적용한다. 0004는 `ALTER TABLE ADD COLUMN`을 쓰므로 한 번만 실행한다. 상가/오피스 기준시가는 별도 적재 없이 Hometax를 실시간 조회하며, 지번 주소는 KV의 법정동코드로 도로명 검색 단계를 생략한다.
 
 ---
 

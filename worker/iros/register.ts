@@ -16,14 +16,24 @@ const PROCESSING_STALE_MS = 10 * 60 * 1000;
 const EXTERNAL_REQUEST_TIMEOUT_MS = 30_000;
 const KOREACONNECT_RETRY_DELAYS_MS = [500, 1_000];
 
-// PDF만 받고 공동담보 목록은 제외한다. 매매목록 포함과 유효사항만 표시는 명세 기본값과 반대로 고정한다.
+// PDF만 받고 공동담보 목록은 제외한다. 매매목록과 말소사항은 모두 포함한다.
+// display는 '0'이 말소사항 포함, '1'이 현재 유효사항만이다. 세무 검토에는 과거 근저당·
+// 가압류의 설정·말소 이력과 이전 소유권 이력이 필요하므로 포함본으로 뗀다.
 const PROPERTY_REGISTER_OPTIONS = {
   pdfHex: 'Y',
   xmlYn: 'N',
   cmortCheck: 'N',
   tradeCheck: 'Y',
-  display: '1',
+  display: '0',
 } as const;
+
+// 발급 옵션이 바뀌면 같은 부동산이라도 내용이 다른 PDF가 나온다. 캐시 키에 옵션을 함께 넣어
+// 이전 옵션으로 받아둔 PDF가 재사용되지 않게 한다. 옵션을 추가·변경하면 이 값이 저절로 바뀌므로
+// 캐시 무효화를 따로 챙길 필요가 없다. 키 이름을 정렬해 객체 리터럴 순서에 영향받지 않는다.
+const PROPERTY_REGISTER_OPTIONS_KEY = Object.entries(PROPERTY_REGISTER_OPTIONS)
+  .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  .map(([key, value]) => `${key}=${value}`)
+  .join('&');
 
 export interface PropertyRegisterEnv {
   KOREACONNECT_API_KEY?: string;
@@ -48,7 +58,7 @@ interface KoreaConnectRequestParameters {
   xmlYn: 'N';
   cmortCheck: 'N';
   tradeCheck: 'Y';
-  display: '1';
+  display: '0';
 }
 
 interface KoreaConnectResponse {
@@ -307,8 +317,9 @@ async function existingReadyDocument(
   const row = await db.prepare(
     `SELECT id, uniq_no, r2_key, byte_size, page_count
      FROM property_register_documents
-     WHERE uniq_no = ? AND status = 'ready' AND expires_at > ? AND r2_key IS NOT NULL`,
-  ).bind(uniqNo, isoNow()).first<any>();
+     WHERE uniq_no = ? AND options_key = ? AND status = 'ready'
+       AND expires_at > ? AND r2_key IS NOT NULL`,
+  ).bind(uniqNo, PROPERTY_REGISTER_OPTIONS_KEY, isoNow()).first<any>();
   if (!row?.r2_key) return null;
   const head = await bucket.head(row.r2_key);
   if (!head) return null;
@@ -330,16 +341,17 @@ async function markDocumentError(
   const now = isoNow();
   await db.prepare(
     `INSERT INTO property_register_documents
-      (id, uniq_no, pin, pin_fmt, address, status, deal_no, deal_date, appr_no,
+      (id, uniq_no, options_key, pin, pin_fmt, address, status, deal_no, deal_date, appr_no,
        error_message, created_at, updated_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, 'error', ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(uniq_no) DO UPDATE SET
+     VALUES (?, ?, ?, ?, ?, ?, 'error', ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(uniq_no, options_key) DO UPDATE SET
       status = 'error', deal_no = excluded.deal_no, deal_date = excluded.deal_date,
       appr_no = excluded.appr_no, error_message = excluded.error_message,
       updated_at = excluded.updated_at, expires_at = excluded.expires_at`,
   ).bind(
     crypto.randomUUID(),
     resolved.uniqNo,
+    PROPERTY_REGISTER_OPTIONS_KEY,
     resolved.item.key,
     resolved.item.pinFmt || '',
     resolved.item.address || '',
@@ -355,8 +367,9 @@ async function markDocumentError(
 
 async function claimDocument(db: D1Database, resolved: ResolvedItem) {
   const previous = await db.prepare(
-    'SELECT id, status, r2_key, updated_at FROM property_register_documents WHERE uniq_no = ?',
-  ).bind(resolved.uniqNo).first<any>();
+    `SELECT id, status, r2_key, updated_at FROM property_register_documents
+     WHERE uniq_no = ? AND options_key = ?`,
+  ).bind(resolved.uniqNo, PROPERTY_REGISTER_OPTIONS_KEY).first<any>();
   const now = isoNow();
   const expiresAt = isoAfter(DOCUMENT_TTL_MS);
 
@@ -370,11 +383,12 @@ async function claimDocument(db: D1Database, resolved: ResolvedItem) {
   if (!previous) {
     const result = await db.prepare(
       `INSERT OR IGNORE INTO property_register_documents
-        (id, uniq_no, pin, pin_fmt, address, status, created_at, updated_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, 'processing', ?, ?, ?)`,
+        (id, uniq_no, options_key, pin, pin_fmt, address, status, created_at, updated_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?)`,
     ).bind(
       crypto.randomUUID(),
       resolved.uniqNo,
+      PROPERTY_REGISTER_OPTIONS_KEY,
       resolved.item.key,
       resolved.item.pinFmt || '',
       resolved.item.address || '',
@@ -393,7 +407,7 @@ async function claimDocument(db: D1Database, resolved: ResolvedItem) {
      SET pin = ?, pin_fmt = ?, address = ?, status = 'processing',
          deal_no = NULL, deal_date = NULL, appr_no = NULL, error_message = NULL,
          updated_at = ?, expires_at = ?
-     WHERE uniq_no = ? AND updated_at = ?`,
+     WHERE uniq_no = ? AND options_key = ? AND updated_at = ?`,
   ).bind(
     resolved.item.key,
     resolved.item.pinFmt || '',
@@ -401,6 +415,7 @@ async function claimDocument(db: D1Database, resolved: ResolvedItem) {
     now,
     expiresAt,
     resolved.uniqNo,
+    PROPERTY_REGISTER_OPTIONS_KEY,
     previous.updated_at,
   ).run();
   if (!result.meta.changes) {
@@ -441,7 +456,7 @@ async function createReadyDocument(
        SET status = 'ready', deal_no = ?, deal_date = ?, appr_no = ?, r2_key = ?,
            content_type = 'application/pdf', byte_size = ?, page_count = ?,
            error_message = NULL, updated_at = ?, expires_at = ?
-       WHERE uniq_no = ?`,
+       WHERE uniq_no = ? AND options_key = ?`,
     ).bind(
       issued.dealNo,
       issued.dealDate,
@@ -452,6 +467,7 @@ async function createReadyDocument(
       isoNow(),
       expiresAt,
       resolved.uniqNo,
+      PROPERTY_REGISTER_OPTIONS_KEY,
     ).run();
     if (previousR2Key && previousR2Key !== newR2Key) {
       await bucket.delete(previousR2Key).catch(() => undefined);
@@ -565,7 +581,8 @@ export async function downloadPropertyRegisterPdf(
     (item) => createReadyDocument(db, bucket, item, credentials),
   );
   const selectionHash = await sha256Hex([
-    'property-register-pdf-v1',
+    'property-register-pdf-v2',
+    PROPERTY_REGISTER_OPTIONS_KEY,
     ...documents.map((document) => document.uniqNo),
   ].join('\n'));
   const filename = documents.length === 1
@@ -617,8 +634,8 @@ export async function downloadPropertyRegisterPdf(
   if (previousDownloadR2Key && previousDownloadR2Key !== r2Key) {
     await bucket.delete(previousDownloadR2Key).catch(() => undefined);
   }
-  await db.prepare(`UPDATE property_register_documents SET downloaded_at = ?, updated_at = ? WHERE uniq_no IN (${documents.map(() => '?').join(', ')})`)
-    .bind(now, now, ...documents.map((document) => document.uniqNo))
+  await db.prepare(`UPDATE property_register_documents SET downloaded_at = ?, updated_at = ? WHERE id IN (${documents.map(() => '?').join(', ')})`)
+    .bind(now, now, ...documents.map((document) => document.id))
     .run();
 
   return pdfResponse(bytes, filename);
